@@ -1,0 +1,29 @@
+# Compiled Objects
+*.o
+*.ko
+*.mod
+*.mod.c
+*.symvers
+*.order
+
+# Compiled Benchmark Binaries
+benchmark/vma_bench
+benchmark/fork_loop
+
+# Kernel Source Trees
+linux*/
+
+# OS Junk
+.DS_Store
+Thumbs.db
+
+# Editor and IDE files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Python cache
+__pycache__/
+*.pyc

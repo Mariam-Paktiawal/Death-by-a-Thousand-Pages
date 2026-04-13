@@ -1,0 +1,194 @@
+name: Build and Test
+
+on: [push, workflow_dispatch]
+
+env:
+  KERNEL_SRC: /usr/local/src/linux-5.15.0-176
+
+jobs:
+  build-and-test:
+    runs-on: self-hosted
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Test if the Required Files are Present
+      run: |
+        # Check required files
+        for file in '.gitignore' 'kernel/vma_hash.h' 'kernel/vma_hash.c' 'kernel/changes.patch' 'benchmark/run_benchmark.sh' 'benchmark/plot_results.py'
+        do
+          if [ ! -f "$file" ]
+          then
+            echo -e "The '$file' file is missing."
+            exit 1
+          fi
+        done
+
+    - name: Test if 'vma_hash.h' Has the Required Content
+      run: |
+        # Check 'kernel/vma_hash.h'
+        for symbol in 'struct vma_hash_entry' 'vma_hash_entry_alloc' 'vma_hash_table_init' 'vma_hash_table_destroy' 'vma_hash_insert_vma' 'vma_hash_remove_vma' 'vma_hash_find'
+        do
+          if ! grep --quiet --fixed-strings "$symbol" 'kernel/vma_hash.h'
+          then
+            echo -e "The 'kernel/vma_hash.h' file is missing '$symbol'."
+            exit 1
+          fi
+        done
+
+    - name: Test if 'vma_hash.c' Has the Required Content
+      run: |
+        # Check 'kernel/vma_hash.c'
+        for symbol in 'vma_hash_insert_vma' 'vma_hash_remove_vma' 'vma_hash_find' 'vma_hash_table_init' 'vma_hash_table_destroy' 'EXPORT_SYMBOL'
+        do
+          if ! grep --quiet --fixed-strings "$symbol" 'kernel/vma_hash.c'
+          then
+            echo -e "The 'kernel/vma_hash.c' file is missing '$symbol'."
+            exit 1
+          fi
+        done
+
+    - name: Test if 'changes.patch' Has the Required Content
+      run: |
+        # Check 'kernel/changes.patch'
+        for pattern in 'CONFIG_VMA_HASH_LOOKUP' 'mm_types\.h' 'mmap\.c' 'fork\.c' 'Kconfig' 'mm/Makefile' 'vma_hash' 'vma_hash_insert_vma' 'vma_hash_remove_vma' 'vma_hash_find'
+        do
+          if ! grep --quiet "$pattern" 'kernel/changes.patch'
+          then
+            echo -e "The 'kernel/changes.patch' file is missing '$pattern'."
+            exit 1
+          fi
+        done
+
+    - name: Select a CPU Core for Benchmarking
+      run: |
+        # Hash runner name to select a consistent core
+        BENCH_CORE=$(( $(printf '%s' "$RUNNER_NAME" | cksum | cut --delimiter=' ' --fields=1) % 4 ))
+        echo "BENCH_CORE=$BENCH_CORE" >> "$GITHUB_ENV"
+
+    - name: Prepare Kernel Source Trees
+      run: |
+        # Create stock and sabotaged kernel trees
+        STOCK_WORK="/srv/com-274/kernel-stock-${RUNNER_NAME}"
+        SABOTAGED_WORK="/srv/com-274/kernel-sabotaged-${RUNNER_NAME}"
+        rm --recursive --force "$STOCK_WORK" "$SABOTAGED_WORK"
+        cp --recursive "$KERNEL_SRC" "$STOCK_WORK"
+        cp --recursive "$KERNEL_SRC" "$SABOTAGED_WORK"
+        echo "STOCK_WORK=$STOCK_WORK" >> "$GITHUB_ENV"
+        echo "SABOTAGED_WORK=$SABOTAGED_WORK" >> "$GITHUB_ENV"
+
+    - name: Apply Changes to Both Trees
+      run: |
+        # Apply to stock tree
+        cd "$STOCK_WORK"
+        patch --strip=1 < "$GITHUB_WORKSPACE/kernel/changes.patch"
+        cp "$GITHUB_WORKSPACE/kernel/vma_hash.h" "$STOCK_WORK/mm/vma_hash.h"
+        cp "$GITHUB_WORKSPACE/kernel/vma_hash.c" "$STOCK_WORK/mm/vma_hash.c"
+
+        # Apply to sabotaged tree
+        cd "$SABOTAGED_WORK"
+        patch --strip=1 < "$GITHUB_WORKSPACE/kernel/changes.patch"
+        cp "$GITHUB_WORKSPACE/kernel/vma_hash.h" "$SABOTAGED_WORK/mm/vma_hash.h"
+        cp "$GITHUB_WORKSPACE/kernel/vma_hash.c" "$SABOTAGED_WORK/mm/vma_hash.c"
+
+    - name: Build the Stock Kernel
+      run: |
+        # Build with CONFIG_VMA_HASH_LOOKUP=n (default)
+        source /etc/profile.d/ccache.sh || true
+        cd "$STOCK_WORK"
+        vng --build > /dev/null 2>&1
+        if [ ! -f 'arch/x86/boot/bzImage' ]
+        then
+          echo -e 'The stock kernel build failed: no bzImage.'
+          exit 1
+        fi
+
+    - name: Build the Sabotaged Kernel
+      run: |
+        # Build with CONFIG_VMA_HASH_LOOKUP=y
+        source /etc/profile.d/ccache.sh || true
+        cd "$SABOTAGED_WORK"
+        vng --kconfig --configitem 'CONFIG_VMA_HASH_LOOKUP=y' > /dev/null 2>&1
+        vng --build > /dev/null 2>&1
+        if [ ! -f 'arch/x86/boot/bzImage' ]
+        then
+          echo -e 'The sabotaged kernel build failed: no bzImage.'
+          exit 1
+        fi
+        if ! grep --quiet 'CONFIG_VMA_HASH_LOOKUP=y' '.config'
+        then
+          echo -e 'CONFIG_VMA_HASH_LOOKUP=y not found in .config.'
+          exit 1
+        fi
+
+    - name: Compile the Benchmark
+      run: make --directory='benchmark'
+
+    - name: Smoke Test the Stock Kernel
+      run: |
+        # Quick sanity check: boot kernel and run grader script
+        cd "$STOCK_WORK"
+        taskset --cpu-list "$BENCH_CORE" vng --cpus 1 --memory '4G' \
+          -- bash "$GITHUB_WORKSPACE/.github/scripts/vm_bench_stock.sh" \
+          "$GITHUB_WORKSPACE/.github/scripts/vm_grader.sh" \
+          > '/tmp/grader_stock_raw.txt' 2>&1 || true
+
+        if ! grep --quiet 'GRADER_SANITY_PASS' '/tmp/grader_stock_raw.txt'
+        then
+          cat '/tmp/grader_stock_raw.txt'
+          echo -e 'The stock kernel sanity check failed.'
+          exit 1
+        fi
+        echo -e 'Stock kernel sanity check passed.'
+        STOCK_UNAME=$(grep --only-matching --max-count=1 'GRADER_UNAME:.*' '/tmp/grader_stock_raw.txt' | sed 's/^GRADER_UNAME://' || true)
+        if [ -n "$STOCK_UNAME" ]
+        then
+          echo -e "Stock kernel: $STOCK_UNAME"
+        fi
+
+    - name: Smoke Test the Sabotaged Kernel and Verify Symbols
+      run: |
+        # Quick sanity check: boot kernel, verify vma_hash symbols, run grader
+        cd "$SABOTAGED_WORK"
+        taskset --cpu-list "$BENCH_CORE" vng --cpus 1 --memory '4G' \
+          -- bash "$GITHUB_WORKSPACE/.github/scripts/vm_bench_sabotaged.sh" \
+          "$GITHUB_WORKSPACE/.github/scripts/vm_grader.sh" \
+          > '/tmp/grader_sabotaged_raw.txt' 2>&1 || true
+
+        if ! grep --quiet 'GRADER_SANITY_PASS' '/tmp/grader_sabotaged_raw.txt'
+        then
+          cat '/tmp/grader_sabotaged_raw.txt'
+          echo -e 'The sabotaged kernel sanity check failed.'
+          exit 1
+        fi
+        echo -e 'Sabotaged kernel sanity check passed.'
+        SABOTAGED_UNAME=$(grep --only-matching --max-count=1 'GRADER_UNAME:.*' '/tmp/grader_sabotaged_raw.txt' | sed 's/^GRADER_UNAME://' || true)
+        if [ -n "$SABOTAGED_UNAME" ]
+        then
+          echo -e "Sabotaged kernel: $SABOTAGED_UNAME"
+        fi
+
+        if grep --quiet 'GRADER_KALLSYMS_NOTFOUND' '/tmp/grader_sabotaged_raw.txt'
+        then
+          cat '/tmp/grader_sabotaged_raw.txt'
+          echo -e 'The vma_hash symbols were not found in /proc/kallsyms.'
+          exit 1
+        fi
+        echo -e 'vma_hash symbols found in /proc/kallsyms:'
+        sed -n '/GRADER_KALLSYMS_START/,/GRADER_KALLSYMS_END/p' '/tmp/grader_sabotaged_raw.txt' | grep --invert-match 'GRADER_KALLSYMS'
+
+    - name: Validate Student Results
+      run: |
+        # Verify all benchmark results
+        python3 "$GITHUB_WORKSPACE/.github/scripts/validate_student_results.py" \
+          'results/'
+
+    - name: Clean Up
+      if: always()
+      run: |
+        rm --recursive --force "$STOCK_WORK" "$SABOTAGED_WORK"
+        rm --force '/tmp/grader_stock_raw.txt' '/tmp/grader_sabotaged_raw.txt'
