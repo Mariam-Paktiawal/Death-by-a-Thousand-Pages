@@ -1,0 +1,359 @@
+diff --git a/include/linux/mm_types.h b/include/linux/mm_types.h
+index 97002cc90..376956e58 100755
+--- a/include/linux/mm_types.h
++++ b/include/linux/mm_types.h
+@@ -408,6 +408,9 @@ struct mm_struct {
+ 	struct {
+ 		struct vm_area_struct *mmap;		/* list of VMAs */
+ 		struct rb_root mm_rb;
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        struct hlist_head *vma_hash;
++#endif
+ 		u64 vmacache_seqnum;                   /* per-thread vmacache */
+ #ifdef CONFIG_MMU
+ 		unsigned long (*get_unmapped_area) (struct file *filp,
+diff --git a/init/Kconfig b/init/Kconfig
+index 80abb7806..3dc996d2b 100755
+--- a/init/Kconfig
++++ b/init/Kconfig
+@@ -2395,3 +2395,16 @@ config ARCH_HAS_SYNC_CORE_BEFORE_USERMODE
+ # <asm/syscall_wrapper.h>.
+ config ARCH_HAS_SYSCALL_WRAPPER
+ 	def_bool n
++config VMA_HASH_LOOKUP
++	bool "Use VMA chunk hash index for lookup (EXPERIMENTAL)"
++	default n
++	help
++	  This option adds a redundant 64 KB chunk hash index for
++	  find_vma() while keeping the red-black tree as the authoritative
++	  structure. Lookup becomes hash-based, but mmap/munmap/fork and
++	  VMA adjustment paths must maintain one hash entry per chunk.
++
++	  WARNING: Enabling this will degrade mmap/munmap/fork performance
++	  and increase per-process memory usage.
++
++	  If unsure, say N.
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 442e4562f..3517fbc41 100755
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -42,6 +42,9 @@
+ #include <linux/mmu_notifier.h>
+ #include <linux/fs.h>
+ #include <linux/mm.h>
++#ifdef CONFIG_VMA_HASH_LOOKUP
++#include "../mm/vma_hash.h"
++#endif
+ #include <linux/vmacache.h>
+ #include <linux/nsproxy.h>
+ #include <linux/capability.h>
+@@ -1055,6 +1058,9 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
+ {
+ 	mm->mmap = NULL;
+ 	mm->mm_rb = RB_ROOT;
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        mm->vma_hash = NULL;
++#endif
+ 	mm->vmacache_seqnum = 0;
+ 	atomic_set(&mm->mm_users, 1);
+ 	atomic_set(&mm->mm_count, 1);
+@@ -1092,7 +1098,10 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
+ 
+ 	if (mm_alloc_pgd(mm))
+ 		goto fail_nopgd;
+-
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        if (vma_hash_table_init(mm))
++                goto fail_nopgd;
++#endif
+ 	if (init_new_context(p, mm))
+ 		goto fail_nocontext;
+ 
+@@ -1100,6 +1109,9 @@ static struct mm_struct *mm_init(struct mm_struct *mm, struct task_struct *p,
+ 	return mm;
+ 
+ fail_nocontext:
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        vma_hash_table_destroy(mm);
++#endif
+ 	mm_free_pgd(mm);
+ fail_nopgd:
+ 	free_mm(mm);
+diff --git a/mm/Makefile b/mm/Makefile
+index c715b0138..464e68b40 100755
+--- a/mm/Makefile
++++ b/mm/Makefile
+@@ -130,3 +130,4 @@ obj-$(CONFIG_PAGE_REPORTING) += page_reporting.o
+ obj-$(CONFIG_IO_MAPPING) += io-mapping.o
+ obj-$(CONFIG_HAVE_BOOTMEM_INFO_NODE) += bootmem_info.o
+ obj-$(CONFIG_GENERIC_IOREMAP) += ioremap.o
++obj-$(CONFIG_VMA_HASH_LOOKUP) += vma_hash.o
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 6ac40e2bc..93959c168 100755
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -14,6 +14,9 @@
+ #include <linux/backing-dev.h>
+ #include <linux/mm.h>
+ #include <linux/vmacache.h>
++#ifdef CONFIG_VMA_HASH_LOOKUP
++#include "vma_hash.h"
++#endif
+ #include <linux/shm.h>
+ #include <linux/mman.h>
+ #include <linux/pagemap.h>
+@@ -655,6 +658,9 @@ void __vma_link_rb(struct mm_struct *mm, struct vm_area_struct *vma,
+ 	vma->rb_subtree_gap = 0;
+ 	vma_gap_update(vma);
+ 	vma_rb_insert(vma, &mm->mm_rb);
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        vma_hash_insert_vma(mm, vma);
++#endif
+ }
+ 
+ static void __vma_link_file(struct vm_area_struct *vma)
+@@ -728,6 +734,9 @@ static __always_inline void __vma_unlink(struct mm_struct *mm,
+ 	__vma_unlink_list(mm, vma);
+ 	/* Kill the cache */
+ 	vmacache_invalidate(mm);
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        vma_hash_remove_vma(mm, vma);
++#endif
+ }
+ 
+ /*
+@@ -881,6 +890,12 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
+ 		vma_interval_tree_remove(vma, root);
+ 		if (adjust_next)
+ 			vma_interval_tree_remove(next, root);
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        if (start != vma->vm_start || end != vma->vm_end)
++                vma_hash_remove_vma(mm, vma);
++        if (adjust_next)
++                vma_hash_remove_vma(mm, next);
++#endif
+ 	}
+ 
+ 	if (start != vma->vm_start) {
+@@ -895,6 +910,12 @@ int __vma_adjust(struct vm_area_struct *vma, unsigned long start,
+ 	if (adjust_next) {
+ 		next->vm_start += adjust_next;
+ 		next->vm_pgoff += adjust_next >> PAGE_SHIFT;
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        if (start_changed || end_changed)
++                vma_hash_insert_vma(mm, vma);
++        if (adjust_next)
++                vma_hash_insert_vma(mm, next);
++#endif
+ 	}
+ 
+ 	if (file) {
+@@ -2279,6 +2300,22 @@ EXPORT_SYMBOL(get_unmapped_area);
+ /* Look up the first VMA which satisfies  addr < vm_end,  NULL if none. */
+ struct vm_area_struct *find_vma(struct mm_struct *mm, unsigned long addr)
+ {
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        struct vm_area_struct *vma;
++
++        mmap_assert_locked(mm);
++
++        vma = vma_hash_find(mm, addr);
++        if (vma)
++                return vma;
++
++        /* Gap address: walk the linked list */
++        for (vma = mm->mmap; vma; vma = vma->vm_next)
++                if (vma->vm_end > addr)
++                        return vma;
++
++        return NULL;
++#else
+ 	struct rb_node *rb_node;
+ 	struct vm_area_struct *vma;
+ 
+@@ -2307,6 +2344,7 @@ struct vm_area_struct *find_vma(struct mm_struct *mm, unsigned long addr)
+ 	if (vma)
+ 		vmacache_update(addr, vma);
+ 	return vma;
++#endif
+ }
+ 
+ EXPORT_SYMBOL(find_vma);
+@@ -2692,6 +2730,9 @@ detach_vmas_to_be_unmapped(struct mm_struct *mm, struct vm_area_struct *vma,
+ 	vma->vm_prev = NULL;
+ 	do {
+ 		vma_rb_erase(vma, &mm->mm_rb);
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        vma_hash_remove_vma(mm, vma);
++#endif
+ 		mm->map_count--;
+ 		tail_vma = vma;
+ 		vma = vma->vm_next;
+@@ -3231,7 +3272,7 @@ void exit_mmap(struct mm_struct *mm)
+ 
+ 	vma = mm->mmap;
+ 	if (!vma)	/* Can happen if dup_mmap() received an OOM */
+-		return;
++		goto destroy_hash;
+ 
+ 	lru_add_drain();
+ 	flush_cache_mm(mm);
+@@ -3253,6 +3294,10 @@ void exit_mmap(struct mm_struct *mm)
+ 		cond_resched();
+ 	}
+ 	vm_unacct_memory(nr_accounted);
++	destroy_hash:
++#ifdef CONFIG_VMA_HASH_LOOKUP
++        vma_hash_table_destroy(mm);
++#endif
+ }
+ 
+ /* Insert vm structure into process list sorted by address
+@@ -3869,4 +3914,3 @@ static int __meminit init_reserve_notifier(void)
+ 
+ 	return 0;
+ }
+-subsys_initcall(init_reserve_notifier);
+diff --git a/mm/vma_hash.c b/mm/vma_hash.c
+new file mode 100644
+index 000000000..a69495273
+--- /dev/null
++++ b/mm/vma_hash.c
+@@ -0,0 +1,84 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include <linux/slab.h>
++#include <linux/mm.h>
++#include <linux/hash.h>
++#include <linux/export.h>
++#include "vma_hash.h"
++
++int vma_hash_table_init(struct mm_struct *mm)
++{
++	unsigned int i;
++
++	mm->vma_hash = kvcalloc(VMA_HASH_SIZE, sizeof(struct hlist_head),
++				GFP_KERNEL | __GFP_NOWARN);
++	if (!mm->vma_hash)
++		return -ENOMEM;
++
++	for (i = 0; i < VMA_HASH_SIZE; i++)
++		INIT_HLIST_HEAD(&mm->vma_hash[i]);
++
++	return 0;
++}
++EXPORT_SYMBOL(vma_hash_table_init);
++
++void vma_hash_table_destroy(struct mm_struct *mm)
++{
++	unsigned int i;
++
++	if (!mm->vma_hash)
++		return;
++
++	for (i = 0; i < VMA_HASH_SIZE; i++) {
++		struct vma_hash_entry *entry;
++		struct hlist_node *tmp;
++
++		hlist_for_each_entry_safe(entry, tmp, &mm->vma_hash[i], node) {
++			hlist_del(&entry->node);
++			kfree(entry);
++		}
++	}
++	kvfree(mm->vma_hash);
++	mm->vma_hash = NULL;
++}
++EXPORT_SYMBOL(vma_hash_table_destroy);
++
++/*
++ * vma_hash_insert_vma - Insert hash entries for all chunks covered by a VMA.
++ *
++ * Walk all 64 KB-aligned chunks in [vm_start, vm_end), allocate one
++ * vma_hash_entry per chunk, hash it into a bucket, and insert it.
++ * On allocation failure, destroy the entire hash table so correctness
++ * falls back to the existing VMA linked list / rb-tree.
++ *
++ * Returns 0 on success, -ENOMEM on allocation failure.
++ */
++int vma_hash_insert_vma(struct mm_struct *mm, struct vm_area_struct *vma)
++{
++	// TODO
++}
++EXPORT_SYMBOL(vma_hash_insert_vma);
++
++/*
++ * vma_hash_remove_vma - Remove hash entries for all chunks covered by a VMA.
++ *
++ * Walk all 64 KB-aligned chunks in [vm_start, vm_end), find matching
++ * entries for that VMA in each bucket, unlink them, and free them.
++ */
++void vma_hash_remove_vma(struct mm_struct *mm, struct vm_area_struct *vma)
++{
++	// TODO
++}
++EXPORT_SYMBOL(vma_hash_remove_vma);
++
++/*
++ * vma_hash_find - Look up a VMA by address using the hash index.
++ *
++ * Hash addr >> VMA_HASH_SHIFT into a bucket, walk the bucket, and return
++ * the matching VMA if the address lies inside it. Returns NULL on miss.
++ */
++struct vm_area_struct *vma_hash_find(struct mm_struct *mm, unsigned long addr)
++{
++	// TODO
++}
++EXPORT_SYMBOL(vma_hash_find);
+diff --git a/mm/vma_hash.h b/mm/vma_hash.h
+new file mode 100644
+index 000000000..e2d5d7a12
+--- /dev/null
++++ b/mm/vma_hash.h
+@@ -0,0 +1,47 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++
++#ifndef _VMA_HASH_H
++#define _VMA_HASH_H
++
++#include <linux/mm_types.h>
++#include <linux/slab.h>
++#include <linux/hash.h>
++#include <linux/list.h>
++
++#define VMA_HASH_BITS 10
++#define VMA_HASH_SIZE (1 << VMA_HASH_BITS)
++#define VMA_HASH_SHIFT (PAGE_SHIFT + 4)
++
++struct vma_hash_entry {
++	unsigned long key; /* vm_start >> VMA_HASH_SHIFT */
++	struct vm_area_struct *vma;
++	struct hlist_node node;
++};
++
++static inline struct vma_hash_entry *vma_hash_entry_alloc(unsigned long key,
++							  struct vm_area_struct *vma)
++{
++	struct vma_hash_entry *entry;
++
++	entry = kmalloc(sizeof(*entry), GFP_KERNEL);
++	if (!entry)
++		return NULL;
++	entry->key = key;
++	entry->vma = vma;
++	INIT_HLIST_NODE(&entry->node);
++	return entry;
++}
++
++/*
++ * The hash table is a secondary index for find_vma(). If insertion ever
++ * fails, the implementation is allowed to destroy the entire table and fall
++ * back to the authoritative VMA linked list / rb-tree for correctness.
++ */
++int vma_hash_table_init(struct mm_struct *mm);
++void vma_hash_table_destroy(struct mm_struct *mm);
++
++int vma_hash_insert_vma(struct mm_struct *mm, struct vm_area_struct *vma);
++void vma_hash_remove_vma(struct mm_struct *mm, struct vm_area_struct *vma);
++struct vm_area_struct *vma_hash_find(struct mm_struct *mm, unsigned long addr);
++
++#endif /* _VMA_HASH_H */

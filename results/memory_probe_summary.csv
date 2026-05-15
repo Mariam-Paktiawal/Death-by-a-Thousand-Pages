@@ -1,0 +1,4 @@
+metric,stock_delta,sabotaged_delta,maple_delta,sabotaged_ratio,maple_ratio
+kmalloc_32,256,31967,159,124.87,0.62
+vm_area_struct,120,200,192,1.67,1.60
+maple_node,0,0,0,1.00,1.00

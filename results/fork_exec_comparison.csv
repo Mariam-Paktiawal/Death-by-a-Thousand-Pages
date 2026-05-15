@@ -1,0 +1,4 @@
+label,count,time_us,ratio
+stock,200,393763.0,1.00
+sabotaged,200,392898.0,1.00
+maple,200,453561.0,1.15
