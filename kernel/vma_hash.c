@@ -55,8 +55,31 @@ EXPORT_SYMBOL(vma_hash_table_destroy);
  */
 int vma_hash_insert_vma(struct mm_struct *mm, struct vm_area_struct *vma)
 {
-	// TODO
+    unsigned long addr;
+
+    if (!mm->vma_hash)
+        return 0;
+
+    for (addr = vma->vm_start;
+         addr < vma->vm_end;
+         addr += (1UL << VMA_HASH_SHIFT)) {
+
+        unsigned long key = addr >> VMA_HASH_SHIFT;
+        int bucket = key % VMA_HASH_SIZE;
+
+        struct vma_hash_entry *entry =
+            vma_hash_entry_alloc(key, vma);
+
+        if (!entry)
+            return -ENOMEM;
+
+        hlist_add_head(&entry->node,
+                       &mm->vma_hash[bucket]);
+    }
+
+    return 0;
 }
+
 EXPORT_SYMBOL(vma_hash_insert_vma);
 
 /*
@@ -64,11 +87,35 @@ EXPORT_SYMBOL(vma_hash_insert_vma);
  *
  * Walk all 64 KB-aligned chunks in [vm_start, vm_end), find matching
  * entries for that VMA in each bucket, unlink them, and free them.
- */
+*/
 void vma_hash_remove_vma(struct mm_struct *mm, struct vm_area_struct *vma)
 {
-	// TODO
+    unsigned long addr;
+
+    if (!mm->vma_hash)
+        return;
+
+    for (addr = vma->vm_start;
+         addr < vma->vm_end;
+         addr += (1UL << VMA_HASH_SHIFT)) {
+
+        unsigned long key = addr >> VMA_HASH_SHIFT;
+        int bucket = key % VMA_HASH_SIZE;
+
+        struct vma_hash_entry *entry;
+        struct hlist_node *tmp;
+
+        hlist_for_each_entry_safe(entry, tmp,
+                                  &mm->vma_hash[bucket], node) {
+
+            if (entry->vma == vma && entry->key == key) {
+                hlist_del(&entry->node);
+                kfree(entry);
+            }
+        }
+    }
 }
+
 EXPORT_SYMBOL(vma_hash_remove_vma);
 
 /*
@@ -79,6 +126,28 @@ EXPORT_SYMBOL(vma_hash_remove_vma);
  */
 struct vm_area_struct *vma_hash_find(struct mm_struct *mm, unsigned long addr)
 {
-	// TODO
+    unsigned long key;
+    int bucket;
+    struct vma_hash_entry *entry;
+
+    if (!mm->vma_hash)
+        return NULL;
+
+    key = addr >> VMA_HASH_SHIFT;
+    bucket = key % VMA_HASH_SIZE;
+
+    hlist_for_each_entry(entry,
+                         &mm->vma_hash[bucket],
+                         node) {
+
+        if (entry->key == key) {
+            struct vm_area_struct *vma = entry->vma;
+
+            if (addr >= vma->vm_start && addr < vma->vm_end)
+                return vma;
+        }
+    }
+
+    return NULL;
 }
 EXPORT_SYMBOL(vma_hash_find);
